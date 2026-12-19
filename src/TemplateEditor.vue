@@ -13,7 +13,14 @@ const stage = ref<HTMLElement>();
 const selected = computed(() => draft.value.blocks.find(block => block.id === selectedId.value));
 const visibleFields = computed(() => props.fields.filter(field => field.name.includes(search.value.trim())));
 const draftValid = computed(() => validTemplate(draft.value));
-const preview = computed(() => draftValid.value ? labelImage({ ...exampleValues(props.fields), ...props.liveValues }, draft.value) : '');
+const preview = computed(() => {
+  if (!draftValid.value) return { image: '', error: '填写有效的尺寸和元素属性后显示预览。' };
+  try {
+    return { image: labelImage({ ...exampleValues(props.fields), ...props.liveValues }, draft.value), error: '' };
+  } catch (error) {
+    return { image: '', error: error instanceof Error ? error.message : '请检查模板排版。' };
+  }
+});
 const hasMissingField = computed(() => draft.value.blocks.some(block => block.fieldId && !props.fields.some(field => field.id === block.fieldId)));
 const horizontalInset = computed(() => draft.value.margin / draft.value.width * 100);
 const verticalInset = computed(() => draft.value.margin / draft.value.height * 100);
@@ -91,8 +98,8 @@ function setSize(event: Event) {
         <button type="button" class="add-text" @click="add()">＋ 添加固定文字</button>
       </div>
       <div class="artboard-wrap">
-        <div v-if="preview" class="artboard" :style="{ aspectRatio: `${draft.width}/${draft.height}`, maxWidth: `${Math.min(290, 330 * draft.width / draft.height)}px` }">
-          <img :src="preview" draggable="false" alt="吊牌模板画布" />
+        <div v-if="preview.image" class="artboard" :style="{ aspectRatio: `${draft.width}/${draft.height}`, maxWidth: `${Math.min(290, 330 * draft.width / draft.height)}px` }">
+          <img :src="preview.image" draggable="false" alt="标签模板画布" />
           <div ref="stage" class="stage" :style="{ inset: `${verticalInset}% ${horizontalInset}%` }">
             <button v-for="block in draft.blocks" :key="block.id" type="button" class="canvas-marker" :class="{ selected: block.id === selectedId }"
               :style="{ left: `${block.x}%`, top: `${block.y}%` }"
@@ -100,7 +107,7 @@ function setSize(event: Event) {
               @click="selectedId = block.id" @pointerdown="startDrag($event, block)" @pointermove="moveDrag($event, block)" @pointerup="drag = undefined" @pointercancel="drag = undefined">⋮⋮</button>
           </div>
         </div>
-        <p v-else class="hint">填写有效的尺寸和元素属性后显示预览。</p>
+        <p v-else class="hint">{{ preview.error }}</p>
       </div>
     </div>
 
@@ -130,7 +137,7 @@ function setSize(event: Event) {
     <p v-if="!draft.blocks.length" class="hint">点左侧字段或添加文字，开始排版。</p>
     <div class="actions template-actions">
       <button type="button" @click="emit('cancel')">退出编辑</button>
-      <button type="button" class="primary" :disabled="!draftValid || !draft.blocks.length || hasMissingField" @click="emit('save')">保存模板</button>
+      <button type="button" class="primary" :disabled="!preview.image || !draft.blocks.length || hasMissingField" @click="emit('save')">保存模板</button>
     </div>
     <p v-if="message" :class="['hint', { error: problem }]" role="status">{{ message }}</p>
   </section>

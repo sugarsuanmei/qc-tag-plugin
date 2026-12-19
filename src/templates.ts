@@ -1,5 +1,7 @@
-export type Source = 'qc' | 'purchase';
-export type LabelField = { id: string; name: string; example?: string };
+export type Preset = 'qc' | 'purchase';
+export type Source = Preset | `table:${string}:${string}`;
+export type LabelField = { id: string; name: string; example?: string; isPrimary?: boolean };
+export type FieldBreaks = Record<string, number[]>;
 export type LabelBlock = {
   id: string;
   fieldId: string;
@@ -17,6 +19,7 @@ export type LabelTemplate = {
   height: number;
   margin: number;
   blocks: LabelBlock[];
+  breaks?: FieldBreaks;
 };
 
 export const sources = {
@@ -38,9 +41,20 @@ export const sources = {
       { id: 'fldxj72B9U', name: '加工厂', example: '样例工厂' },
     ],
   },
-} satisfies Record<Source, { tableId: string; name: string; numberField: string; fields: LabelField[] }>;
+} satisfies Record<Preset, { tableId: string; name: string; numberField: string; fields: LabelField[] }>;
 
-export function baseTemplates(source: Source): LabelTemplate[] {
+export function presetFor(source: Source) {
+  return source === 'qc' || source === 'purchase' ? sources[source] : undefined;
+}
+
+export function baseTemplates(source: Source, fields: LabelField[] = []): LabelTemplate[] {
+  if (!presetFor(source)) {
+    const field = fields.find(item => item.isPrimary) ?? fields[0];
+    return [{
+      id: 'table-default', name: '通用标签', width: 50, height: 40, margin: 1.5,
+      blocks: field ? [{ id: 'main', fieldId: field.id, text: '', x: 50, y: 50, font: 4.4, align: 'center', bold: true }] : [],
+    }];
+  }
   if (source === 'qc') {
     return [{
       id: 'qc-dispatch', name: '出货吊牌', width: 40, height: 60, margin: 2.5,
@@ -64,7 +78,33 @@ export function baseTemplates(source: Source): LabelTemplate[] {
 }
 
 export function copyTemplate(template: LabelTemplate): LabelTemplate {
-  return { ...template, blocks: template.blocks.map(block => ({ ...block })) };
+  const copy = { ...template, blocks: template.blocks.map(block => ({ ...block })) };
+  if (template.breaks) copy.breaks = Object.fromEntries(Object.entries(template.breaks).map(([id, points]) => [id, [...points]]));
+  return copy;
+}
+
+// 换行位置只计算字段值，不含前缀。组合字符和表情各占一个位置。
+const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+export function characters(text: string): string[] {
+  return segmenter ? Array.from(segmenter.segment(text), item => item.segment) : Array.from(text);
+}
+
+export function fieldText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+export function splitField(text: string, points: number[]): string[] {
+  if (!points.length) return [text];
+  const chars = characters(text);
+  const lines: string[] = [];
+  let start = 0;
+  for (const end of points) {
+    if (end >= chars.length) break;
+    lines.push(chars.slice(start, end).join(''));
+    start = end;
+  }
+  lines.push(chars.slice(start).join(''));
+  return lines;
 }
 
 export function exampleValues(fields: LabelField[]): Record<string, string> {

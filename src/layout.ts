@@ -1,5 +1,5 @@
-import { validBlock } from './templates';
-import type { LabelTemplate } from './templates';
+import { fieldText, splitField, validBlock } from './templates';
+import type { FieldBreaks, LabelTemplate } from './templates';
 
 export type Size = { width: number; height: number };
 export type Layout = {
@@ -31,17 +31,20 @@ export function validLayout(layout: Layout): boolean {
 export function validTemplate(template: LabelTemplate): boolean {
   return typeof template.name === 'string' && Boolean(template.name.trim()) && validSize(template)
     && Number.isFinite(template.margin) && template.margin >= 0 && template.margin * 2 < Math.min(template.width, template.height)
-    && Array.isArray(template.blocks) && template.blocks.every(validBlock);
+    && Array.isArray(template.blocks) && template.blocks.every(validBlock)
+    && (template.breaks === undefined || (!!template.breaks && typeof template.breaks === 'object'
+      && !Array.isArray(template.breaks) && Object.values(template.breaks).every(points =>
+        Array.isArray(points) && points.every((p, i) => Number.isSafeInteger(p) && p > (i ? points[i - 1] : 0)))));
 }
 
-export function labelImage(values: Record<string, string>, template: LabelTemplate): string {
+export function labelImage(values: Record<string, string>, template: LabelTemplate, overrides: FieldBreaks = {}): string {
   if (!validTemplate(template)) throw new Error('请检查模板的名称、尺寸、边距和元素属性。');
   const canvas = document.createElement('canvas');
   const pixelsPerMm = 300 / 25.4;
   canvas.width = Math.round(template.width * pixelsPerMm);
   canvas.height = Math.round(template.height * pixelsPerMm);
   const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('当前客户端无法生成吊牌图片。');
+  if (!ctx) throw new Error('当前客户端无法生成标签图片。');
 
   const { width, height } = canvas;
   const margin = template.margin * pixelsPerMm;
@@ -55,15 +58,41 @@ export function labelImage(values: Record<string, string>, template: LabelTempla
   ctx.fillStyle = '#000';
   ctx.textBaseline = 'middle';
   const font = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif';
-  for (const block of template.blocks) {
-    const value = (block.text + (block.fieldId ? values[block.fieldId] || '' : '')).replace(/\s+/g, ' ').trim();
+  const rows = template.blocks.map(block => {
+    const id = block.fieldId;
+    const lines = splitField(fieldText(values[id] || ''), id ? overrides[id] ?? template.breaks?.[id] ?? [] : []);
+    lines[0] = fieldText(block.text + lines[0]);
+    return { block, lines: lines.map(s => s.trim()).filter(Boolean), y: block.y / 100 * contentHeight };
+  }).filter(row => row.lines.length);
+  for (const { block, lines, y } of rows) {
     const relativeX = block.x / 100 * contentWidth;
     const maxWidth = block.align === 'center' ? 2 * Math.min(relativeX, contentWidth - relativeX)
       : block.align === 'right' ? relativeX : contentWidth - relativeX;
-    if (!value || maxWidth < 1) continue;
-    ctx.font = `${block.bold ? 700 : 500} ${block.font * pixelsPerMm}px ${font}`;
+    if (maxWidth < 1) continue;
+    let size = block.font * pixelsPerMm;
+    const fontAt = (px: number) => `${block.bold ? 700 : 500} ${px}px ${font}`;
+    ctx.font = fontAt(size);
     ctx.textAlign = block.align;
-    ctx.fillText(value, margin + relativeX, margin + block.y / 100 * contentHeight, maxWidth);
+    if (lines.length === 1) {
+      ctx.fillText(lines[0], margin + relativeX, margin + y, maxWidth);
+      continue;
+    }
+
+    // 只调整换行的字段。相邻的多行字段各自使用间隔的一半，单行字段保留原字号和位置。
+    let top = 0, bottom = contentHeight;
+    for (const other of rows) {
+      const gap = other.lines.length > 1 ? Math.abs(y - other.y) / 2 : other.block.font * pixelsPerMm * 0.6;
+      if (other.y < y) top = Math.max(top, other.y + gap);
+      if (other.y > y) bottom = Math.min(bottom, other.y - gap);
+    }
+    if (bottom <= top) throw new Error('字段间距不足，请在模板里拉开上下间距再换行。');
+    const longest = lines.reduce((width, text) => Math.max(width, ctx.measureText(text).width), 0);
+    size = Math.min(size, (bottom - top) / (1.2 * lines.length), size * maxWidth / longest);
+    ctx.font = fontAt(size);
+    const spacing = size * 1.2;
+    const fullHeight = spacing * lines.length;
+    const start = Math.max(top, Math.min(y - fullHeight / 2, bottom - fullHeight));
+    lines.forEach((text, i) => ctx.fillText(text, margin + relativeX, margin + start + (i + 0.5) * spacing, maxWidth));
   }
   return canvas.toDataURL('image/png');
 }

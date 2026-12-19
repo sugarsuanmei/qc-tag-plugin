@@ -1,6 +1,6 @@
 import { validLayout, validSize, validTemplate } from './layout';
 import { baseTemplates, copyTemplate, sources } from './templates';
-import type { LabelBlock, LabelTemplate, Source } from './templates';
+import type { LabelBlock, LabelField, LabelTemplate, Source } from './templates';
 
 const memory = new Map<Source, LabelTemplate[]>();
 const storageKey = (source: Source) => `qc-label-templates-v2-${source}`;
@@ -26,10 +26,10 @@ function migrateQc(templates: LabelTemplate[]) {
   }
 }
 
-export function loadTemplates(source: Source): LabelTemplate[] {
+export function loadTemplates(source: Source, fields: LabelField[] = []): LabelTemplate[] {
   const existing = memory.get(source);
   if (existing) return existing.map(copyTemplate);
-  const defaults = baseTemplates(source);
+  const defaults = baseTemplates(source, fields);
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey(source)) || 'null');
     if (Array.isArray(saved)) {

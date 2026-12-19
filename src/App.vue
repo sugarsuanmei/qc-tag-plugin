@@ -2,19 +2,21 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { bitable } from '@lark-base-open/js-sdk';
 import TemplateEditor from './TemplateEditor.vue';
+import ManualBreaks from './ManualBreaks.vue';
 import { labelImage, makePdf, validTemplate } from './layout';
-import { connectPrinter } from './printer';
-import type { Printer, PrinterConnection } from './printer';
-import { openPrintWindow } from './printWindow';
-import { maxBatch, readCheckedRows, readFields, readLabels } from './records';
+import { usePrinter } from './usePrinter';
+import { connectTemporarily } from './printWindow';
+import type { PrinterConnection } from './printer';
+import { maxBatch, readCheckedRows, readFields, readLabels, sameSelection } from './records';
 import type { CheckedRows } from './records';
 import { loadTemplates, saveTemplates } from './templateStorage';
-import { copyTemplate, exampleValues, sources } from './templates';
-import type { LabelField, LabelTemplate, Source } from './templates';
+import { copyTemplate, exampleValues, presetFor, sources } from './templates';
+import type { FieldBreaks, LabelField, LabelTemplate, Preset, Source } from './templates';
 
 const query = new URLSearchParams(window.location.search);
 const sample = window.top === window && query.get('sample') === '1';
-const sampleSource: Source = query.get('table') === 'purchase' ? 'purchase' : 'qc';
+const sampleSource: Preset = query.get('table') === 'purchase' ? 'purchase' : 'qc';
+const tableName = ref('');
 const source = ref<Source | null>(null);
 const fields = ref<LabelField[]>([]);
 const templates = ref<LabelTemplate[]>([]);
@@ -29,30 +31,43 @@ const checked = ref(sample ? 3 : 0);
 const selectedRows = shallowRef<CheckedRows | null>(null);
 const previewPosition = ref(1);
 const previewRefresh = ref(0);
-const printPreview = ref('');
+const previewValues = shallowRef<Record<string, string>>();
+const rowBreaks = ref(new Map<string, FieldBreaks>());
+const breakMessage = ref('');
+const previewId = computed(() => selectedRows.value?.ids[previewPosition.value - 1] ?? String(previewPosition.value));
+const printPreview = computed(() => {
+  if (!previewValues.value || !activeTemplate.value) return { image: '', error: '' };
+  try {
+    const image = labelImage(previewValues.value, activeTemplate.value, rowBreaks.value.get(previewId.value));
+    return { image, error: '' };
+  } catch (error) {
+    return { image: '', error: message(error) };
+  }
+});
 const printPreviewError = ref('');
 const inTable = ref(sample);
 const selectionMessage = ref(sample ? '3 条示例记录' : '正在读取当前视图…');
 const running = ref<'pdf' | 'print' | ''>('');
 const result = ref('');
 const resultError = ref(false);
-const connection = shallowRef<PrinterConnection>();
-const hosted = window.top !== window && location.protocol === 'https:';
-const token = ref('');
-const printerName = ref('');
-const printers = ref<Printer[]>([]);
-const printerMessage = ref('未连接本地打印客户端。');
-const title = computed(() => source.value === 'purchase' ? '采购标签打印' : '质检吊牌打印');
+const { connection, hosted, token, printerName, printers, phase, printerMessage, offlineList, quickPrinter,
+  refreshPrinters, refreshingPrinters, refreshNotice, storeList,
+  connect, startPrinter, disconnectPrinter } = usePrinter(source, running);
+const title = computed(() => source.value === 'purchase' ? '采购标签打印'
+  : source.value === 'qc' ? '质检吊牌打印' : tableName.value ? `${tableName.value} · 标签打印` : '标签打印');
+watch(title, value => { document.title = value; }, { immediate: true });
+const firstField = computed(() => fields.value.find(item => item.id === activeTemplate.value?.blocks[0]?.fieldId));
 const canBuild = computed(() => inTable.value && checked.value > 0 && checked.value <= maxBatch && activeTemplate.value?.blocks.length && !draft.value && !running.value);
 
 let refreshing = false;
 let timer = 0;
 let dispose: (() => void) | undefined;
 
-function setSource(next: Source) {
+function setSource(next: Source, currentFields: LabelField[], name: string) {
   source.value = next;
-  fields.value = sources[next].fields;
-  templates.value = loadTemplates(next);
+  tableName.value = name;
+  fields.value = currentFields;
+  templates.value = loadTemplates(next, currentFields);
   activeId.value = templates.value[0]?.id || '';
   closeEditor();
   result.value = '';
@@ -98,32 +113,55 @@ function saveDraft() {
   result.value = permanent ? `已保存「${saved.name}」。` : '浏览器未允许保存，模板在当前页面有效。';
 }
 
+function clearSelection(reason: string) {
+  selectedRows.value = null;
+  inTable.value = false;
+  checked.value = 0;
+  selectionMessage.value = reason;
+  tableName.value = '';
+  source.value = null;
+  templates.value = [];
+  fields.value = [];
+  closeEditor();
+  result.value = '';
+}
+
+let refreshAgain = false;
 async function refreshSelection() {
-  if (sample || refreshing || running.value) return;
+  if (sample || running.value) return;
+  if (refreshing) { refreshAgain = true; return; }
   refreshing = true;
   try {
     const rows = await readCheckedRows();
+    if (running.value) return;
+    if (!rows) {
+      clearSelection('请打开支持行首勾选的数据表视图。');
+      return;
+    }
     const previous = selectedRows.value;
-    if (!rows || previous?.source !== rows.source || previous.ids.length !== rows.ids.length
-      || rows.ids.some((id, index) => id !== previous.ids[index])) {
-      selectedRows.value = rows;
+    if (rows.source !== source.value || previous?.viewId !== rows.viewId) {
+      inTable.value = false;
+      const [available, name] = await Promise.all([
+        readFields(rows),
+        rows.table.getName?.().catch(() => '') ?? '',
+      ]);
+      if (refreshAgain || running.value) return;
+      if (rows.source !== source.value) setSource(rows.source, available, name);
+      else {
+        fields.value = available;
+        tableName.value = name;
+        liveValues.value = null;
+      }
     }
-    inTable.value = Boolean(rows);
-    checked.value = rows?.ids.length || 0;
-    selectionMessage.value = rows
-      ? checked.value ? `已勾选 ${checked.value} 条` : '请勾选左侧行首的复选框。'
-      : '请打开「质检吊牌任务表」或「采购管理」的表格视图。';
-    if (rows && rows.source !== source.value) {
-      setSource(rows.source);
-      fields.value = await readFields(rows);
-    }
+    if (!sameSelection(previous, rows)) selectedRows.value = rows;
+    inTable.value = true;
+    checked.value = rows.ids.length;
+    selectionMessage.value = checked.value ? `已勾选 ${checked.value} 条` : '请勾选左侧行首的复选框。';
   } catch (error) {
-    selectedRows.value = null;
-    inTable.value = false;
-    checked.value = 0;
-    selectionMessage.value = message(error);
+    clearSelection(message(error));
   } finally {
     refreshing = false;
+    if (refreshAgain) { refreshAgain = false; void refreshSelection(); }
   }
 }
 
@@ -133,14 +171,44 @@ function message(error: unknown): string {
 
 function sampleLabels(currentSource: Source) {
   const values = exampleValues(fields.value);
-  const number = sources[currentSource].numberField;
+  const number = presetFor(currentSource)?.numberField;
+  if (!number) return [values];
   return [1, 2, 3].map(index => ({ ...values, [number]: `${values[number].slice(0, -1)}${index}` }));
 }
 
+// 临时换行按记录 ID 保存。换序、翻页不串单，取消勾选或更换模板时清除。
+watch(activeTemplate, () => rowBreaks.value.clear());
+watch(selectedRows, rows => {
+  const kept = new Set(rows?.ids);
+  for (const id of rowBreaks.value.keys()) if (!kept.has(id)) rowBreaks.value.delete(id);
+});
 watch([selectedRows, activeTemplate], () => { previewPosition.value = 1; });
 
+function changeBreaks(field: string, points?: number[]) {
+  breakMessage.value = '';
+  const id = previewId.value;
+  const rules = { ...rowBreaks.value.get(id) };
+  if (points) rules[field] = points;
+  else delete rules[field];
+  if (Object.keys(rules).length) rowBreaks.value.set(id, rules);
+  else rowBreaks.value.delete(id);
+}
+
+function saveBreaks(field: string, points: number[]) {
+  const template = activeTemplate.value;
+  if (!source.value || !template || printPreview.value.error || running.value) return;
+  const rules = { ...template.breaks };
+  if (points.length) rules[field] = [...points];
+  else delete rules[field];
+  template.breaks = rules;
+  changeBreaks(field);
+  const saved = saveTemplates(source.value, templates.value);
+  breakMessage.value = saved ? `已在本机更新「${template.name}」的换行设置。` : '浏览器未允许保存，换行仅在当前页面有效。';
+}
+
 watch([selectedRows, activeTemplate, draft, previewPosition, previewRefresh], async (_, __, onCleanup) => {
-  printPreview.value = '';
+  previewValues.value = undefined;
+  breakMessage.value = '';
   printPreviewError.value = '';
   const rows = selectedRows.value;
   const template = activeTemplate.value;
@@ -155,7 +223,7 @@ watch([selectedRows, activeTemplate, draft, previewPosition, previewRefresh], as
       ? (await readLabels({ ...rows, ids: [rows.ids[position]] }, template.blocks.map(item => item.fieldId)))[0]
       : sampleLabels(current)[position];
     await document.fonts.ready;
-    if (currentRequest) printPreview.value = labelImage(values, template);
+    if (currentRequest) previewValues.value = values;
   } catch (error) {
     if (currentRequest) printPreviewError.value = message(error);
   }
@@ -184,19 +252,6 @@ async function previewFirst() {
   }
 }
 
-function connect(inWindow = false) {
-  if (running.value) return;
-  connection.value?.disconnect();
-  printers.value = [];
-  printerName.value = '';
-  printerMessage.value = '正在连接…';
-  const start = inWindow ? openPrintWindow : connectPrinter;
-  connection.value = start(token.value, list => {
-    printers.value = list;
-    if (!list.some(printer => printer.name === printerName.value)) printerName.value = '';
-  }, status => { printerMessage.value = status; });
-}
-
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -210,27 +265,45 @@ function download(blob: Blob, name: string) {
 
 async function run(action: 'pdf' | 'print') {
   if (!canBuild.value || !source.value || !activeTemplate.value) return;
+  if (action === 'print' && refreshingPrinters.value) return;
+  refreshNotice.value = '';
   running.value = action;
   result.value = '';
   resultError.value = false;
   const template = copyTemplate(activeTemplate.value);
   const current = source.value;
-  const printer = printerName.value;
-  const client = connection.value;
+  const printer = printerName.value || quickPrinter.value;
+  let temporary: PrinterConnection | undefined;
 
   try {
-    if (action === 'print' && (!client?.connected || !printers.value.some(item => item.name === printer))) {
+    // Keep the browser's user gesture and wait for a verified printer before reading the batch.
+    if (action === 'print' && quickPrinter.value) {
+      temporary = await connectTemporarily(token.value, storeList, printer);
+    }
+    const client = temporary ?? connection.value;
+    if (action === 'print' && (!client?.connected || (!temporary && !printers.value.some(item => item.name === printer)))) {
       throw new Error('请连接打印客户端并选定标签打印机。');
     }
     const rows = sample ? null : await readCheckedRows();
-    if (!sample && (!rows || rows.source !== current)) throw new Error('请在当前模板对应的表中重新勾选记录。');
+    if (!sample && (!rows || rows.source !== current || !sameSelection(rows, selectedRows.value))) {
+      throw new Error('数据表、视图或勾选记录已变化，请核对最新预览后重试。');
+    }
     const boundFields = template.blocks.map(item => item.fieldId).filter(Boolean);
     if (boundFields.some(id => !fields.value.some(field => field.id === id))) throw new Error('模板里有字段已不存在，请重新绑定。');
     const labels = rows ? await readLabels(rows, boundFields) : sampleLabels(current);
     await document.fonts.ready;
-    const images = labels.map(values => labelImage(values, template));
-    if (action === 'pdf') {
-      const pdf = await makePdf(images, template);
+    const images = labels.map((values, index) => {
+      const id = rows?.ids[index] ?? String(index + 1);
+      if (!presetFor(current) && !template.blocks.some(b => b.text.trim() || values[b.fieldId])) {
+        throw new Error(`第 ${index + 1} 张标签没有可打印的内容，请编辑模板，选择有值的字段。`);
+      }
+      return labelImage(values, template, rowBreaks.value.get(id));
+    });
+    const pdf = action === 'pdf' ? await makePdf(images, template) : null;
+    if (rows && !sameSelection(rows, await readCheckedRows())) {
+      throw new Error('勾选记录或当前视图已变化，本次未提交，请核对预览后重试。');
+    }
+    if (pdf) {
       const safeName = template.name.replace(/[<>:"/\\|?*]/g, '-');
       download(pdf, `${safeName}-${template.width}x${template.height}mm-${images.length}张.pdf`);
       result.value = `已生成 ${images.length} 张标签 PDF。`;
@@ -242,6 +315,7 @@ async function run(action: 'pdf' | 'print') {
     resultError.value = true;
     result.value = message(error);
   } finally {
+    temporary?.disconnect();
     running.value = '';
     void refreshSelection();
   }
@@ -249,7 +323,7 @@ async function run(action: 'pdf' | 'print') {
 
 onMounted(() => {
   if (sample) {
-    setSource(sampleSource);
+    setSource(sampleSource, sources[sampleSource].fields, sources[sampleSource].name);
     return;
   }
   if (window.top === window) {
@@ -257,23 +331,14 @@ onMounted(() => {
     return;
   }
   dispose = bitable.base.onSelectionChange(() => void refreshSelection());
-  timer = window.setInterval(() => void refreshSelection(), 1200);
+  timer = window.setInterval(() => { if (!refreshing) void refreshSelection(); }, 1200);
   void refreshSelection();
-  if (hosted) return;
-  void fetch('./local-print-config').then(async response => {
-    if (!response.ok || connection.value) return;
-    const config = await response.json() as { token?: string };
-    if (config.token && !connection.value) {
-      token.value = config.token;
-      connect();
-    }
-  }).catch(() => { /* Manual pairing remains available. */ });
+  startPrinter();
 });
 
 onUnmounted(() => {
   window.clearInterval(timer);
   dispose?.();
-  connection.value?.disconnect();
 });
 </script>
 
@@ -284,11 +349,14 @@ onUnmounted(() => {
       <p class="selection" aria-live="polite">{{ selectionMessage }}</p>
     </header>
 
-    <section v-if="source" class="block template-block" aria-label="模板">
+    <section v-if="source && inTable" class="block template-block" aria-label="模板">
       <label for="active-template">打印模板</label>
       <select id="active-template" v-model="activeId" :disabled="!!running || !!draft">
         <option v-for="template in templates" :key="template.id" :value="template.id">{{ template.name }} · {{ template.width }} × {{ template.height }} mm</option>
       </select>
+      <p v-if="!draft && activeTemplate?.id === 'table-default' && activeTemplate.blocks.length === 1 && firstField" class="hint">
+        当前打印「{{ firstField.name }}」。点「编辑模板」可以更换或添加本表字段。
+      </p>
       <div v-if="!draft" class="template-tools">
         <button type="button" :disabled="!!running" @click="edit('edit')">编辑模板</button>
         <button type="button" :disabled="!!running" @click="edit('copy')">复制模板</button>
@@ -299,14 +367,14 @@ onUnmounted(() => {
       <p v-if="checked > maxBatch" class="error">每批最多 {{ maxBatch }} 张，请分批操作。</p>
     </section>
 
-    <section v-if="activeTemplate && !draft && checked" class="block print-preview" aria-label="打印预览">
+    <section v-if="inTable && activeTemplate && !draft && checked" class="block print-preview" aria-label="打印预览">
       <div class="print-preview-header">
         <h2>打印预览</h2>
         <span class="print-preview-size">{{ activeTemplate.width }} × {{ activeTemplate.height }} mm</span>
       </div>
       <div class="print-preview-stage" aria-live="polite">
-        <img v-if="printPreview" :src="printPreview" :alt="`第 ${previewPosition} 张标签预览`" />
-        <p v-else-if="printPreviewError" class="error">{{ printPreviewError }}</p>
+        <img v-if="printPreview.image" :src="printPreview.image" :alt="`第 ${previewPosition} 张标签预览`" />
+        <p v-else-if="printPreviewError || printPreview.error" class="error">{{ printPreviewError || printPreview.error }}</p>
         <p v-else class="hint">正在读取第 {{ previewPosition }} 条…</p>
       </div>
       <div class="print-preview-nav">
@@ -315,29 +383,40 @@ onUnmounted(() => {
         <button type="button" :disabled="previewPosition >= checked" @click="previewPosition++">下一张</button>
         <button type="button" class="preview-refresh" @click="previewRefresh++">刷新预览</button>
       </div>
+      <ManualBreaks v-if="previewValues" :fields="fields" :template="activeTemplate" :values="previewValues"
+        :overrides="rowBreaks.get(previewId)" :disabled="!!running" :can-save="!printPreview.error"
+        @change="changeBreaks" @save="saveBreaks" />
+      <p v-if="breakMessage" class="hint" role="status">{{ breakMessage }}</p>
     </section>
 
     <section class="block" aria-label="打印机">
-      <label for="printer">标签打印机</label>
-      <select id="printer" v-model="printerName" :disabled="!!running || !printers.length">
+      <div class="printer-heading">
+        <label for="printer">打印机</label>
+        <button v-if="phase === 'online' || offlineList" type="button" :disabled="!!running || refreshingPrinters"
+          @click="refreshPrinters">{{ refreshingPrinters ? '刷新中…' : '刷新列表' }}</button>
+      </div>
+      <select id="printer" v-model="printerName" :disabled="!!running || refreshingPrinters || !printers.length">
         <option disabled value="">请选择打印机</option>
-        <option v-for="printer in printers" :key="printer.name" :value="printer.name">{{ printer.displayName || printer.name }}</option>
+        <option v-for="printer in printers" :key="printer.name" :value="printer.name">{{ printer.displayName ? `${printer.displayName}（${printer.name}）` : printer.name }}</option>
       </select>
       <p class="hint" aria-live="polite">{{ printerMessage }}</p>
-      <button v-if="hosted && !printers.length" class="primary open-connection" type="button"
-        :disabled="!!running" @click="connect(true)">打开打印连接页</button>
+      <p v-if="refreshNotice" class="hint" role="status">{{ refreshNotice }}</p>
+      <button v-if="hosted && phase === 'offline'" class="open-connection" :class="{ primary: !quickPrinter }" type="button"
+        :disabled="!!running || refreshingPrinters" @click="connect('popup')">打开打印连接页</button>
       <details>
-        <summary>{{ hosted ? '连接口令与直接连接' : '连接本地打印客户端' }}</summary>
+        <summary>{{ phase === 'online' ? '连接设置' : hosted ? '连接口令与直接连接' : '连接本地打印客户端' }}</summary>
         <div class="connect">
-          <input v-model="token" type="password" aria-label="连接口令" placeholder="连接口令（如已设置）" autocomplete="off" :disabled="!!running" @keydown.enter="connect(hosted)" />
-          <button type="button" :disabled="!!running" @click="connect()">{{ hosted ? '直接连接' : '连接' }}</button>
+          <input v-model="token" type="password" aria-label="连接口令" placeholder="连接口令（如已设置）" autocomplete="off" :disabled="!!running" @keydown.enter="connect(hosted ? 'popup' : 'direct')" />
+          <button type="button" :disabled="!!running || refreshingPrinters" @click="connect()">{{ hosted ? '直接连接' : '连接' }}</button>
         </div>
+        <p class="hint">每张表分别记住本机选择。连接口令不写入浏览器存储。</p>
+        <button v-if="connection" type="button" class="open-connection" :disabled="!!running || refreshingPrinters" @click="disconnectPrinter">断开并停止自动连接</button>
       </details>
     </section>
 
     <div class="actions">
       <button type="button" :disabled="!canBuild" @click="run('pdf')">{{ running === 'pdf' ? '正在生成…' : '导出 PDF' }}</button>
-      <button type="button" class="primary" :disabled="!canBuild || !printerName" @click="run('print')">
+      <button type="button" class="primary" :disabled="!canBuild || !printerName || refreshingPrinters" @click="run('print')">
         {{ running === 'print' ? '正在提交…' : checked ? `打印 ${checked} 张` : '直接打印' }}
       </button>
     </div>
@@ -346,5 +425,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.printer-heading { display: flex; align-items: center; justify-content: space-between; }
+.printer-heading button { min-height: 30px; padding: 4px 10px; font-size: 13px; }
 .open-connection { width: 100%; margin-top: 10px; }
 </style>
