@@ -1,0 +1,22 @@
+{
+  "name": "qc-tag-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@lark-base-open/js-sdk": "^1.0.0",
+    "jspdf": "^2.5.2",
+    "socket.io-client": "^4.8.1",
+    "vue": "^3.4.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^4.6.0",
+    "typescript": "~5.4.5",
+    "vite": "^4.5.0",
+    "vue-tsc": "^2.0.0"
+  },
+  "output": "dist"
+}
