@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { bitable } from '@lark-base-open/js-sdk';
-import type { Socket } from 'socket.io-client';
 import TemplateEditor from './TemplateEditor.vue';
 import { labelImage, makePdf, validTemplate } from './layout';
-import { connectPrinter, submitBatch } from './printer';
-import type { Printer } from './printer';
+import { connectPrinter } from './printer';
+import type { Printer, PrinterConnection } from './printer';
+import { openPrintWindow } from './printWindow';
 import { maxBatch, readCheckedRows, readFields, readLabels } from './records';
 import type { CheckedRows } from './records';
 import { loadTemplates, saveTemplates } from './templateStorage';
@@ -36,7 +36,8 @@ const selectionMessage = ref(sample ? '3 条示例记录' : '正在读取当前�
 const running = ref<'pdf' | 'print' | ''>('');
 const result = ref('');
 const resultError = ref(false);
-const connection = shallowRef<Socket>();
+const connection = shallowRef<PrinterConnection>();
+const hosted = window.top !== window && location.protocol === 'https:';
 const token = ref('');
 const printerName = ref('');
 const printers = ref<Printer[]>([]);
@@ -183,12 +184,14 @@ async function previewFirst() {
   }
 }
 
-function connect() {
+function connect(inWindow = false) {
+  if (running.value) return;
   connection.value?.disconnect();
   printers.value = [];
   printerName.value = '';
   printerMessage.value = '正在连接…';
-  connection.value = connectPrinter(token.value, list => {
+  const start = inWindow ? openPrintWindow : connectPrinter;
+  connection.value = start(token.value, list => {
     printers.value = list;
     if (!list.some(printer => printer.name === printerName.value)) printerName.value = '';
   }, status => { printerMessage.value = status; });
@@ -232,7 +235,7 @@ async function run(action: 'pdf' | 'print') {
       download(pdf, `${safeName}-${template.width}x${template.height}mm-${images.length}张.pdf`);
       result.value = `已生成 ${images.length} 张标签 PDF。`;
     } else if (client) {
-      await submitBatch(client, printer, images, template);
+      await client.print(printer, images, template);
       result.value = `已向「${printer}」提交 ${images.length} 张标签。`;
     }
   } catch (error) {
@@ -256,6 +259,7 @@ onMounted(() => {
   dispose = bitable.base.onSelectionChange(() => void refreshSelection());
   timer = window.setInterval(() => void refreshSelection(), 1200);
   void refreshSelection();
+  if (hosted) return;
   void fetch('./local-print-config').then(async response => {
     if (!response.ok || connection.value) return;
     const config = await response.json() as { token?: string };
@@ -320,11 +324,13 @@ onUnmounted(() => {
         <option v-for="printer in printers" :key="printer.name" :value="printer.name">{{ printer.displayName || printer.name }}</option>
       </select>
       <p class="hint" aria-live="polite">{{ printerMessage }}</p>
+      <button v-if="hosted && !printers.length" class="primary open-connection" type="button"
+        :disabled="!!running" @click="connect(true)">打开打印连接页</button>
       <details>
-        <summary>连接本地打印客户端</summary>
+        <summary>{{ hosted ? '连接口令与直接连接' : '连接本地打印客户端' }}</summary>
         <div class="connect">
-          <input v-model="token" type="password" aria-label="连接口令" placeholder="连接口令（如已设置）" autocomplete="off" :disabled="!!running" @keydown.enter="connect" />
-          <button type="button" :disabled="!!running" @click="connect">连接</button>
+          <input v-model="token" type="password" aria-label="连接口令" placeholder="连接口令（如已设置）" autocomplete="off" :disabled="!!running" @keydown.enter="connect(hosted)" />
+          <button type="button" :disabled="!!running" @click="connect()">{{ hosted ? '直接连接' : '连接' }}</button>
         </div>
       </details>
     </section>
@@ -338,3 +344,7 @@ onUnmounted(() => {
     <p v-if="result" :class="['result', { error: resultError }]" role="status">{{ result }}</p>
   </main>
 </template>
+
+<style scoped>
+.open-connection { width: 100%; margin-top: 10px; }
+</style>

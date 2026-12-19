@@ -6,19 +6,29 @@ import { printHtml } from './layout';
 export type Printer = { name: string; displayName?: string };
 type Receipt = { templateId?: string; msg?: string };
 
-export function connectPrinter(token: string, onPrinters: (list: Printer[]) => void, onStatus: (message: string) => void): Socket {
+export type PrinterConnection = {
+  readonly connected: boolean;
+  disconnect(): void;
+  print(printer: string, images: string[], size: Size): Promise<void>;
+};
+
+export function connectPrinter(token: string, onPrinters: (list: Printer[]) => void,
+  onStatus: (message: string) => void, timeout = 5000): PrinterConnection {
   const socket = io('http://127.0.0.1:17521', {
     transports: ['websocket'],
     auth: { token },
-    timeout: 5000,
+    timeout,
     reconnection: false,
     autoConnect: false,
   });
 
-  const timer = window.setTimeout(() => {
-    socket.disconnect();
-    onStatus('未收到打印机列表。请检查本地打印客户端、端口 17521 和连接口令。');
-  }, 6500);
+  let timer = 0;
+  socket.on('connect', () => {
+    timer = window.setTimeout(() => {
+      socket.disconnect();
+      onStatus('未收到打印机列表。请检查 HiPrint 和 Windows 打印机设置。');
+    }, 6500);
+  });
   socket.on('printerList', (value: Printer[]) => {
     window.clearTimeout(timer);
     const available = Array.isArray(value)
@@ -27,20 +37,31 @@ export function connectPrinter(token: string, onPrinters: (list: Printer[]) => v
     onPrinters(available);
     onStatus(available.length ? '已连接，请选择吊牌打印机。' : '已连接，Windows 尚未识别到实体打印机。');
   });
-  socket.on('connect_error', () => {
+  socket.on('connect_error', error => {
     window.clearTimeout(timer);
     onPrinters([]);
-    onStatus('本地打印客户端连接失败。请检查客户端是否已打开、端口 17521 及连接口令。');
+    onStatus(/auth|token|认证|口令/i.test(error.message)
+      ? '连接口令不正确，请核对 HiPrint 的 TOKEN 设置。'
+      : '连接失败。请确认 HiPrint 已在 17521 端口启动，并检查本机访问权限。');
   });
   socket.on('disconnect', () => {
     window.clearTimeout(timer);
     onPrinters([]);
     onStatus('本地打印客户端已断开。');
   });
-  return socket.connect();
+  socket.connect();
+  return {
+    get connected() { return socket.connected; },
+    disconnect() {
+      window.clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.disconnect();
+    },
+    print(printer, images, size) { return submitBatch(socket, printer, images, size); },
+  };
 }
 
-export async function submitBatch(socket: Socket, printer: string, images: string[], size: Size) {
+async function submitBatch(socket: Socket, printer: string, images: string[], size: Size) {
   if (!socket.connected) throw new Error('本地打印客户端已断开，请重新连接。');
   if (!printer) throw new Error('请选择吊牌打印机。');
   const templateId = `qc-tags-${crypto.randomUUID()}`;

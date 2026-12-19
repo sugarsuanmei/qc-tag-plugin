@@ -1,5 +1,10 @@
 import { createApp } from 'vue';
-import App from './App.vue';
 import './style.css';
 
-createApp(App).mount('#app');
+async function start() {
+  const printerPage = window.top === window && location.hash === '#connect-printer';
+  const page = printerPage ? await import('./PrinterPage.vue') : await import('./App.vue');
+  createApp(page.default).mount('#app');
+}
+
+void start();
