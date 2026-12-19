@@ -2,6 +2,8 @@ export type Preset = 'qc' | 'purchase';
 export type Source = Preset | `table:${string}:${string}`;
 export type LabelField = { id: string; name: string; example?: string; isPrimary?: boolean };
 export type FieldBreaks = Record<string, number[]>;
+export const lineSpacing = { min: 1, max: 3, default: 1.2 } as const;
+export const letterSpacing = { min: -0.2, max: 1, step: 0.05, default: 0 } as const;
 export type LabelBlock = {
   id: string;
   fieldId: string;
@@ -9,6 +11,8 @@ export type LabelBlock = {
   x: number;
   y: number;
   font: number;
+  lineSpacing?: number;
+  letterSpacing?: number; // Extra millimetres between adjacent characters.
   align: 'left' | 'center' | 'right';
   bold: boolean;
 };
@@ -93,6 +97,17 @@ export function fieldText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+// Templates keep only grapheme offsets. A field's contents always come from the record.
+export function fieldBreakPoints(original: string, display: string): number[] | undefined {
+  if (display === original) return [];
+  const lines = display.split('\n');
+  if (lines.join('') !== original || lines.some(line => !line.trim())) return;
+  const lengths = lines.map(line => characters(line).length);
+  if (lengths.reduce((n, len) => n + len, 0) !== characters(original).length) return;
+  let end = 0;
+  return lengths.slice(0, -1).map(len => (end += len));
+}
+
 export function splitField(text: string, points: number[]): string[] {
   if (!points.length) return [text];
   const chars = characters(text);
@@ -115,5 +130,9 @@ export function validBlock(block: LabelBlock): boolean {
   return Boolean(block.id) && typeof block.fieldId === 'string' && typeof block.text === 'string' && block.text.length <= 100
     && typeof block.bold === 'boolean' && ['left', 'center', 'right'].includes(block.align)
     && [block.x, block.y].every(value => Number.isFinite(value) && value >= 0 && value <= 100)
+    && (block.lineSpacing === undefined || (Number.isFinite(block.lineSpacing)
+      && block.lineSpacing >= lineSpacing.min && block.lineSpacing <= lineSpacing.max))
+    && (block.letterSpacing === undefined || (Number.isFinite(block.letterSpacing)
+      && block.letterSpacing >= letterSpacing.min && block.letterSpacing <= letterSpacing.max))
     && Number.isFinite(block.font) && block.font >= 1 && block.font <= 35;
 }
