@@ -75,6 +75,10 @@ export function printHtml(images: string[], { width, height }: Size): string {
     html, body { margin: 0; padding: 0; width: ${width}mm; }
     .qc-tags > section.hiprint-printPaper { display: block; box-sizing: border-box; width: ${width}mm; height: ${height}mm; overflow: hidden; position: static; margin: 0; padding: 0; border: 0; break-after: auto; page-break-after: auto; }
     .qc-tags > section.hiprint-printPaper + section.hiprint-printPaper { break-before: page; page-break-before: always; }
+    /* HiPrint 的排版引擎会取整纸张高度。限制在当前页内，避免不足一像素的溢出另起空页。 */
+    @media print {
+      .qc-tags > section.hiprint-printPaper { max-height: 100vh; }
+    }
     .qc-tags img { display: block; width: 100%; height: 100%; }
   </style><div class="qc-tags">${pages}</div>`;
 }
